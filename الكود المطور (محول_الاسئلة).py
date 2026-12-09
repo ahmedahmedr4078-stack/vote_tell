@@ -32,7 +32,7 @@ def db_query(query, params=(), fetch=False):
     conn.close()
     return res
 
-# --- المحلل الذكي (المضبوط على تنسيق ملفك) ---
+# --- المحلل الذكي ---
 def parse_multiple_quizzes(text):
     # تقسيم النص بناءً على النجمة التي تسبق الرقم (مثل *1.)
     blocks = re.split(r'(?m)^\*\d+\.', text)
@@ -60,19 +60,26 @@ def parse_multiple_quizzes(text):
     return all_quizzes
 
 # --- المهام ---
-async def send_single_poll(context, chat_id, quiz):
-    try:
-        await context.bot.send_poll(chat_id, quiz['q'], quiz['opts'], type=Poll.QUIZ, 
-                                    correct_option_id=quiz['c'], explanation=quiz['e'], is_anonymous=True)
-        return True
-    except: return False
-
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[KeyboardButton("📝 إرسال بنك أسئلة")], [KeyboardButton("⚙️ إعدادات القنوات")]]
-    await update.message.reply_text("أهلاً بك! أرسل الأسئلة (نص أو ملف txt):", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
+    await update.message.reply_text("مرحباً بك! أنا البوت الخاص بنشر بنك الأسئلة. أرسل ملف .txt أو نصاً للبدء.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
 
 async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_data = context.user_data
     text = update.message.text
+    
+    # 1. حالة ربط قناة جديدة
+    if user_data.get('state') == 'linking':
+        try:
+            chat = await context.bot.get_chat(text)
+            db_query("INSERT OR REPLACE INTO linked_chats (chat_id, title) VALUES (?, ?)", (str(chat.id), chat.title))
+            await update.message.reply_text(f"✅ تم ربط قناة: {chat.title}")
+        except Exception as e:
+            await update.message.reply_text(f"❌ فشل الربط! تأكد أن البوت مشرف في القناة.\nالخطأ: {str(e)}")
+        user_data['state'] = None
+        return
+
+    # 2. استقبال ملفات الأسئلة
     if update.message.document:
         file = await context.bot.get_file(update.message.document.file_id)
         content = await file.download_as_bytearray()
@@ -80,63 +87,73 @@ async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except: text = content.decode('cp1256')
     
     if text == "📝 إرسال بنك أسئلة":
-        await update.message.reply_text("أرسل الأسئلة الآن:")
-        context.user_data['state'] = 'waiting_quiz'
-        return
-    
-    if context.user_data.get('state') == 'waiting_quiz':
+        await update.message.reply_text("أرسل الأسئلة الآن (ملف txt أو نص):")
+        user_data['state'] = 'waiting_quiz'
+    elif text == "⚙️ إعدادات القنوات":
+        await show_channel_settings(update)
+    elif user_data.get('state') == 'waiting_quiz':
         quizzes = parse_multiple_quizzes(text)
         if not quizzes:
             await update.message.reply_text("❌ لم أستطع فهم التنسيق. تأكد من وجود '*' قبل السؤال و '+' قبل الخيارات.")
             return
-        context.user_data['drafts'] = quizzes
-        context.user_data['selected'] = []
-        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال. ابدأ النشر:", 
-                                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("نعم، اختر القنوات", callback_data="show_menu")]]))
-        context.user_data['state'] = None
-    
-    elif text == "⚙️ إعدادات القنوات":
-        chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
-        kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
-        kb.append([InlineKeyboardButton("🔗 ربط قناة", callback_data='add_new')])
-        await update.message.reply_text("إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
+        user_data['drafts'] = quizzes
+        user_data['selected'] = []
+        user_data['state'] = None
+        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("نشر الأسئلة", callback_data="show_menu")]]))
+
+async def show_channel_settings(update: Update):
+    chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
+    kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
+    kb.append([InlineKeyboardButton("🔗 ربط قناة جديدة", callback_data='add_new')])
+    await update.message.reply_text("⚙️ إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
     await query.answer()
 
-    if data == "show_menu":
+    if data == 'add_new':
+        context.user_data['state'] = 'linking'
+        await query.edit_message_text("أرسل يوزر القناة (@channel) أو الآيدي الخاص بها:")
+    elif data.startswith('rem_'):
+        db_query("DELETE FROM linked_chats WHERE chat_id=?", (data.split('_')[1],))
+        await query.edit_message_text("✅ تم الحذف.")
+        await show_channel_settings(query)
+    elif data == "show_menu":
         chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
         selected = context.user_data.get('selected', [])
         kb = [[InlineKeyboardButton(f"{'✅ ' if str(cid) in selected else '⬜️ '}{title}", callback_data=f"tog_{cid}")] for cid, title in chats]
-        kb.append([InlineKeyboardButton("🚀 نشر", callback_data="pub_selected"), InlineKeyboardButton("📢 الكل", callback_data="pub_all")])
+        kb.append([InlineKeyboardButton("🚀 نشر في المختار", callback_data="pub_selected"), InlineKeyboardButton("📢 نشر في الكل", callback_data="pub_all")])
         await query.edit_message_text("🎯 اختر وجهة النشر:", reply_markup=InlineKeyboardMarkup(kb))
-    
     elif data.startswith('tog_'):
         cid = data.split('_')[1]
-        if cid in context.user_data['selected']: context.user_data['selected'].remove(cid)
-        else: context.user_data['selected'].append(cid)
-        await callback_handler(update, context) # تحديث القائمة
-        
+        selected = context.user_data.setdefault('selected', [])
+        if cid in selected: selected.remove(cid)
+        else: selected.append(cid)
+        await callback_handler(update, context) # تحديث
     elif data.startswith('pub_'):
         drafts = context.user_data.get('drafts', [])
         targets = [str(c[0]) for c in db_query("SELECT chat_id FROM linked_chats", fetch=True)] if data == "pub_all" else context.user_data.get('selected', [])
         
+        if not targets:
+            await query.edit_message_text("⚠️ لم يتم اختيار قنوات!")
+            return
+            
         await query.edit_message_text("⏳ جاري النشر...")
         sent = 0
         for quiz in drafts:
             for tid in targets:
-                if await send_single_poll(context, tid, quiz): sent += 1
+                try: 
+                    await context.bot.send_poll(tid, quiz['q'], quiz['opts'], type=Poll.QUIZ, correct_option_id=quiz['c'], explanation=quiz['e'], is_anonymous=True)
+                    sent += 1
+                except Exception as e: logging.error(f"Error: {e}")
                 await asyncio.sleep(1.5)
-        await query.edit_message_text(f"✅ تم الانتهاء! إرسال {sent} سؤال بنجاح.")
-
-    elif data == 'add_new': await query.edit_message_text("أرسل معرف القناة (@) أو الآيدي:")
+        await query.edit_message_text(f"✅ تم الانتهاء! تم إرسال {sent} استطلاع.")
 
 if __name__ == '__main__':
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT | filters.Document.ALL, handle_msg))
-    print("🚀 البوت يعمل!")
+    print("🚀 البوت يعمل الآن!")
     app.run_polling()
