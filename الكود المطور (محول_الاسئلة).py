@@ -2,18 +2,22 @@ import sqlite3, asyncio, os, re, logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, Poll
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 
-TOKEN = os.getenv("TOKEN")
-DB_PATH = "multi_quiz.db"
-logging.basicConfig(level=logging.INFO)
+# 🔴 إعدادات البوت
+TOKEN = os.getenv("TOKEN") 
+DB_PATH = "bot_database.db"
 
-# --- قاعدة البيانات ---
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute('CREATE TABLE IF NOT EXISTS linked_chats (chat_id TEXT PRIMARY KEY, title TEXT)')
-init_db()
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 
-# --- المحلل الاحترافي مع الترقيم ---
+# --- قاعدة بيانات احترافية ---
+def get_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute('CREATE TABLE IF NOT EXISTS linked_chats (chat_id TEXT PRIMARY KEY, title TEXT)')
+    conn.commit()
+    return conn
+
+# --- المحلل الذكي (النسخة الاحترافية) ---
 def parse_quizzes(text):
+    # تقطيع الأسئلة بأي تنسيق رقمي أو نجمي
     blocks = re.split(r'(?m)^\s*[\*١1]\.?\s+', text)
     quizzes = []
     letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
@@ -23,58 +27,67 @@ def parse_quizzes(text):
         q = f"{i}. {lines[0]}"[:300]
         opts, c_idx, exp = [], 0, ""
         for line in lines[1:]:
-            if line.lower().startswith(('#', 'شرح', 'تفسير')): exp = line[1:].strip()[:200]
+            if line.lower().startswith(('#', 'شرح', 'تفسير')): exp = f"{line[1:].strip()}"[:200]
             elif re.match(r'^[\+\-\*\•]', line):
                 opt = re.sub(r'^[\+\-\*\•]\s*', '', line).strip()
                 if opt.endswith(('=', '(صح)', '[صح]')): c_idx = len(opts); opt = re.sub(r'(=|\(صح\)|\[صح\])$', '', opt).strip()
-                opts.append(f"{letters[len(opts)]}. {opt}"[:100] if len(opts) < len(letters) else opt)
+                opts.append(f"{letters[len(opts)]}. {opt}"[:100])
         if q and len(opts) >= 2: quizzes.append({'q': q, 'opts': opts[:10], 'c': c_idx, 'e': exp})
     return quizzes
 
-# --- دالة النشر الذكي ---
-async def publish_quizzes(update: Update, context: ContextTypes.DEFAULT_TYPE, target_id):
-    query = update.callback_query
-    drafts = context.user_data.get('drafts', [])
-    targets = [target_id] if target_id != "all" else [c[0] for c in sqlite3.connect(DB_PATH).execute("SELECT chat_id FROM linked_chats").fetchall()]
-    
-    await query.edit_message_text(f"🚀 جاري النشر...")
-    for quiz in drafts:
-        for tid in targets:
-            try:
-                await context.bot.send_poll(tid, quiz['q'], quiz['opts'], type=Poll.QUIZ, correct_option_id=quiz['c'], explanation=quiz['e'], is_anonymous=True)
-                await asyncio.sleep(1.8)
-            except Exception as e: logging.error(f"Error: {e}")
-    await query.edit_message_text(f"✅ تم الانتهاء من نشر {len(drafts)} سؤال مرقم.")
-
-# --- دوال الإدارة والردود ---
+# --- الدوال الأساسية ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    kb = [[KeyboardButton("📝 إرسال بنك أسئلة"), KeyboardButton("⚙️ إدارة القنوات")]]
-    await update.message.reply_text("مرحباً! أنا جاهز للنشر المرقم.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
+    kb = [[KeyboardButton("📝 إرسال بنك أسئلة"), KeyboardButton("🔗 ربط قناة")]]
+    await update.message.reply_text("👋 <b>مرحباً بك في نظام النشر الذكي</b>\n\nاختر إجراءً من القائمة أدناه:", 
+                                    reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True), parse_mode="HTML")
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    if text == "📝 إرسال بنك أسئلة":
+        await update.message.reply_text("📥 أرسل ملف الأسئلة (.txt) الآن:")
+        context.user_data['state'] = 'waiting_file'
+    elif text == "🔗 ربط قناة":
+        context.user_data['state'] = 'linking'
+        await update.message.reply_text("أرسل يوزر القناة (@channel) أو الآيدي الآن:")
+    elif context.user_data.get('state') == 'linking':
+        try:
+            chat = await context.bot.get_chat(text)
+            conn = get_db()
+            conn.execute("INSERT OR REPLACE INTO linked_chats VALUES (?, ?)", (str(chat.id), chat.title))
+            conn.commit()
+            await update.message.reply_text(f"✅ تم ربط <b>{chat.title}</b> بنجاح!", parse_mode="HTML")
+            context.user_data['state'] = None
+        except Exception as e: await update.message.reply_text(f"❌ خطأ: {e}")
+
+async def handle_docs(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    file = await context.bot.get_file(update.message.document.file_id)
+    content = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
+    quizzes = parse_quizzes(content)
+    if not quizzes: await update.message.reply_text("⚠️ لم أجد أسئلة بالتنسيق المطلوب!"); return
+    context.user_data['drafts'] = quizzes
+    await update.message.reply_text(f"✅ تم تحليل <b>{len(quizzes)}</b> سؤال.\nهل تريد النشر؟", 
+                                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 نشر في الجميع", callback_data="pub_all")]]), parse_mode="HTML")
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query; data = query.data; await query.answer()
-    if data == "show_menu":
-        chats = sqlite3.connect(DB_PATH).execute("SELECT chat_id, title FROM linked_chats").fetchall()
-        kb = [[InlineKeyboardButton(f"📍 {c[1]}", callback_data=f"pub_{c[0]}")] for c in chats]
-        kb.append([InlineKeyboardButton("📢 الكل", callback_data="pub_all")])
-        await query.edit_message_text("🎯 اختر وجهة النشر:", reply_markup=InlineKeyboardMarkup(kb))
-    elif data.startswith("pub_"): await publish_quizzes(update, context, data.split('_')[1] if data != "pub_all" else "all")
-
-async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message.text == "📝 إرسال بنك أسئلة":
-        await update.message.reply_text("📥 أرسل الملف الآن.")
-        context.user_data['state'] = 'waiting_file'
-    elif update.message.document:
-        content = (await (await context.bot.get_file(update.message.document.file_id)).download_as_bytearray()).decode('utf-8', errors='ignore')
-        quizzes = parse_quizzes(content)
-        if not quizzes: await update.message.reply_text("⚠️ تنسيق غير صحيح!"); return
-        context.user_data['drafts'] = quizzes
-        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال مرقم.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 نشر الآن", callback_data="show_menu")]]))
+    query = update.callback_query; await query.answer()
+    if query.data == "pub_all":
+        drafts = context.user_data.get('drafts', [])
+        targets = [c[0] for c in get_db().execute("SELECT chat_id FROM linked_chats").fetchall()]
+        if not targets: await query.edit_message_text("❌ لا توجد قنوات مرتبطة!"); return
+        await query.edit_message_text("⏳ جاري النشر...")
+        for q in drafts:
+            for tid in targets:
+                try: 
+                    await context.bot.send_poll(tid, q['q'], q['opts'], type=Poll.QUIZ, correct_option_id=q['c'], explanation=q['e'], is_anonymous=True)
+                    await asyncio.sleep(1.8)
+                except: continue
+        await query.edit_message_text("✨ اكتمل النشر بنجاح!")
 
 if __name__ == '__main__':
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.TEXT | filters.Document.ALL, handle_incoming))
-    print("🚀 البوت يعمل الآن بنجاح!")
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_docs))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    print("🚀 البوت يعمل بنظام احترافي..")
     app.run_polling()
