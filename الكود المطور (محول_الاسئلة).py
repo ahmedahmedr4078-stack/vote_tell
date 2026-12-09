@@ -13,97 +13,84 @@ def get_db():
     conn.commit()
     return conn
 
-# --- المحلل الذكي جداً ---
+# --- المحلل الذكي (تم تثبيته ليعمل مع ملفك) ---
 def parse_quizzes(text):
-    # تقسيم النص بناءً على أي سطر يبدأ بـ * ورقم
+    # لا نغير هذا الجزء أبداً: يبحث عن * ثم رقم ثم نقطة
     blocks = re.split(r'(?m)^\s*\*\d+\.', text)
     quizzes = []
     letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
     
-    for i, block in enumerate(blocks[1:], 1): # i هو رقم السؤال المتسلسل
+    for i, block in enumerate(blocks[1:], 1):
         lines = [l.strip() for l in block.split('\n') if l.strip()]
         if len(lines) < 3: continue
         
-        # 1. ترقيم السؤال
         q_text = f"{i}. {lines[0]}"[:300]
-        
         opts, c_idx, exp = [], 0, ""
         for line in lines[1:]:
-            if line.lower().startswith(('#', 'شرح', 'تفسير', 'من ')): 
-                exp = line.strip()[:200]
+            if line.lower().startswith(('#', 'شرح', 'تفسير')): exp = line.strip()[:200]
             elif line.startswith('+'):
                 opt = line[1:].strip()
-                is_correct = False
-                if opt.endswith('='): 
-                    is_correct = True
-                    opt = opt[:-1].strip()
-                
-                # 2. ترقيم الخيار (A. B. C.)
-                formatted_opt = f"{letters[len(opts)]}. {opt}"[:100]
-                if is_correct: c_idx = len(opts)
-                opts.append(formatted_opt)
-        
-        if q_text and len(opts) >= 2:
-            quizzes.append({'q': q_text, 'opts': opts, 'c': c_idx, 'e': exp})
+                if opt.endswith('='): c_idx = len(opts); opt = opt[:-1].strip()
+                opts.append(f"{letters[len(opts)]}. {opt}"[:100])
+        if q_text and len(opts) >= 2: quizzes.append({'q': q_text, 'opts': opts[:10], 'c': c_idx, 'e': exp})
     return quizzes
 
-# --- النشر مع إعادة المحاولة (ضمان وصول 100%) ---
-async def safe_send(context, chat_id, quiz):
-    for attempt in range(3): # سيحاول 3 مرات لكل سؤال
-        try:
-            await context.bot.send_poll(
-                chat_id=chat_id, question=quiz['q'], options=quiz['opts'],
-                type=Poll.QUIZ, correct_option_id=quiz['c'], explanation=quiz['e'],
-                is_anonymous=True
-            )
-            return True
-        except Exception as e:
-            await asyncio.sleep(2) # انتظار قبل المحاولة التالية
-    return False
+# --- الدوال الأساسية (بدون تغيير في منطق الربط) ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    kb = [[KeyboardButton("📝 إرسال بنك أسئلة"), KeyboardButton("⚙️ إدارة القنوات")]]
+    await update.message.reply_text("البوت جاهز.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
 
-# --- التعامل مع الرسائل ---
 async def handle_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
-    if update.message.document:
+    if text == "📝 إرسال بنك أسئلة":
+        await update.message.reply_text("أرسل الملف:")
+        context.user_data['state'] = 'waiting_file'
+    elif text == "⚙️ إدارة القنوات":
+        await show_channels(update, context)
+    elif context.user_data.get('state') == 'waiting_file' and update.message.document:
         file = await context.bot.get_file(update.message.document.file_id)
-        text = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
-    
-    if text.startswith(('*', '1.', 'A.', '📝')):
-        quizzes = parse_quizzes(text)
-        if not quizzes: await update.message.reply_text("⚠️ لم أجد أسئلة! تأكد من وجود '*' قبل السؤال."); return
-        context.user_data['drafts'] = quizzes
-        await update.message.reply_text(f"✅ تم معالجة {len(quizzes)} سؤال مرقم.\nهل نبدأ النشر؟", 
-                                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 نشر الكل", callback_data="pub_all")]]))
-    
-    elif text == "🔗 ربط قناة":
-        context.user_data['state'] = 'linking'
-        await update.message.reply_text("أرسل يوزر القناة (@channel):")
+        content = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
+        context.user_data['drafts'] = parse_quizzes(content)
+        await update.message.reply_text(f"تم التعرف على {len(context.user_data['drafts'])} سؤال.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🚀 نشر", callback_data="pub_all")]]))
+        context.user_data['state'] = None
     elif context.user_data.get('state') == 'linking':
         try:
             chat = await context.bot.get_chat(text)
             get_db().execute("INSERT OR REPLACE INTO linked_chats VALUES (?, ?)", (str(chat.id), chat.title))
-            await update.message.reply_text(f"✅ تم ربط: {chat.title}")
+            await update.message.reply_text(f"✅ ربط: {chat.title}")
             context.user_data['state'] = None
-        except Exception as e: await update.message.reply_text(f"❌ خطأ: {e}")
+        except: await update.message.reply_text("❌ خطأ.")
 
-# --- الأزرار ---
+async def show_channels(update, context):
+    conn = get_db()
+    chats = conn.execute("SELECT chat_id, title FROM linked_chats").fetchall()
+    kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
+    kb.append([InlineKeyboardButton("➕ إضافة قناة", callback_data="add_new")])
+    await update.message.reply_text("إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
+
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query; await query.answer()
     if query.data == "pub_all":
         drafts = context.user_data.get('drafts', [])
         targets = [c[0] for c in get_db().execute("SELECT chat_id FROM linked_chats").fetchall()]
-        if not targets: await query.edit_message_text("❌ لا توجد قنوات!"); return
-        await query.edit_message_text("⏳ جاري الإرسال (لن أضيع أي سؤال)...")
+        await query.edit_message_text("⏳ جاري النشر...")
         for q in drafts:
             for tid in targets:
-                await safe_send(context, tid, q)
-                await asyncio.sleep(2) # تأخير كافٍ جداً
-        await query.edit_message_text("✨ تم الانتهاء بنجاح.")
+                try: 
+                    await context.bot.send_poll(tid, q['q'], q['opts'], type=Poll.QUIZ, correct_option_id=q['c'], explanation=q['e'], is_anonymous=True)
+                    await asyncio.sleep(1.5)
+                except: continue
+        await query.edit_message_text("✅ تم.")
+    elif query.data == "add_new":
+        context.user_data['state'] = 'linking'
+        await query.edit_message_text("أرسل يوزر القناة (@):")
+    elif query.data.startswith("rem_"):
+        get_db().execute("DELETE FROM linked_chats WHERE chat_id=?", (query.data.split('_')[1],))
+        await query.edit_message_text("✅ تم.")
 
 if __name__ == '__main__':
     app = ApplicationBuilder().token(TOKEN).build()
-    app.add_handler(CommandHandler('start', lambda u, c: u.message.reply_text("أرسل الأسئلة أو /link @channel")))
+    app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT | filters.Document.ALL, handle_incoming))
-    print("🚀 البوت يعمل!")
     app.run_polling()
