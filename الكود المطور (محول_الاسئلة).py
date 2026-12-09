@@ -32,30 +32,31 @@ def db_query(query, params=(), fetch=False):
     conn.close()
     return res
 
-# --- المحلل الذكي (يدعم كل الصيغ) ---
+# --- المحلل الذكي (المضبوط على تنسيق ملفك) ---
 def parse_multiple_quizzes(text):
-    # تقسيم ذكي للأسئلة
-    blocks = re.split(r'(?m)^\s*(?:\d+[\.\-\)]|[\*•\-#])\s+', text)
+    # تقسيم النص بناءً على النجمة التي تسبق الرقم (مثل *1.)
+    blocks = re.split(r'(?m)^\*\d+\.', text)
     all_quizzes = []
     for block in blocks:
-        if len(block.strip()) < 5: continue
-        lines = block.strip().split('\n')
-        q = lines[0].strip()[:250]
+        if len(block.strip()) < 10: continue
+        lines = [l.strip() for l in block.strip().split('\n') if l.strip()]
+        
+        q = lines[0] # السؤال
         opts, c_idx, exp = [], 0, ""
+        
         for line in lines[1:]:
-            line = line.strip()
-            # كشف الخيارات (أرقام، حروف، رموز)
-            if re.match(r'^[\+\-\*\•\d\u0621-\u064A\a-zA-Z][\.\-\)\s]', line):
-                clean_opt = re.sub(r'^[\+\-\*\•\d\u0621-\u064A\a-zA-Z][\.\-\)\s]*', '', line).strip()
-                # كشف الإجابة الصحيحة بأي شكل
-                if re.search(r'(=|\(صح\)|\[صح\]|\*|\(true\))$', clean_opt, re.IGNORECASE):
+            if line.startswith('#'):
+                exp = line[1:].strip()
+                continue
+            if line.startswith('+'):
+                clean_opt = line[1:].strip()
+                if clean_opt.endswith('='):
                     c_idx = len(opts)
-                    clean_opt = re.sub(r'(=|\(صح\)|\[صح\]|\*|\(true\))', '', clean_opt, flags=re.IGNORECASE).strip()
+                    clean_opt = clean_opt[:-1].strip()
                 opts.append(clean_opt[:100])
-            elif re.match(r'^(#|شرح|تفسير|ملاحظة)', line, re.IGNORECASE):
-                exp = re.sub(r'^(#|شرح:|تفسير:|ملاحظة:)', '', line, flags=re.IGNORECASE).strip()[:190]
-        if q and 2 <= len(opts) <= 10:
-            all_quizzes.append({'q': q, 'opts': opts, 'c': c_idx, 'e': exp})
+        
+        if q and len(opts) >= 2:
+            all_quizzes.append({'q': q[:250], 'opts': opts, 'c': c_idx, 'e': exp[:190]})
     return all_quizzes
 
 # --- المهام ---
@@ -68,76 +69,74 @@ async def send_single_poll(context, chat_id, quiz):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[KeyboardButton("📝 إرسال بنك أسئلة")], [KeyboardButton("⚙️ إعدادات القنوات")]]
-    await update.message.reply_text("مرحباً! أرسل أسئلتك كنص أو كملف txt.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
+    await update.message.reply_text("أهلاً بك! أرسل الأسئلة (نص أو ملف txt):", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
 
 async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
-    
-    # معالجة الملفات
     if update.message.document:
         file = await context.bot.get_file(update.message.document.file_id)
         content = await file.download_as_bytearray()
-        text = content.decode('utf-8')
+        try: text = content.decode('utf-8')
+        except: text = content.decode('cp1256')
     
     if text == "📝 إرسال بنك أسئلة":
-        await update.message.reply_text("أرسل الأسئلة (نص أو ملف txt):")
+        await update.message.reply_text("أرسل الأسئلة الآن:")
         context.user_data['state'] = 'waiting_quiz'
         return
     
     if context.user_data.get('state') == 'waiting_quiz':
         quizzes = parse_multiple_quizzes(text)
         if not quizzes:
-            await update.message.reply_text("❌ لم أستطع فهم التنسيق. تأكد من وجود سؤال وخيارات.")
+            await update.message.reply_text("❌ لم أستطع فهم التنسيق. تأكد من وجود '*' قبل السؤال و '+' قبل الخيارات.")
             return
         context.user_data['drafts'] = quizzes
         context.user_data['selected'] = []
-        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال. هل تريد البدء بالنشر؟", 
+        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال. ابدأ النشر:", 
                                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("نعم، اختر القنوات", callback_data="show_menu")]]))
         context.user_data['state'] = None
     
-    # ... (بقية منطق إعدادات القنوات كما كان) ...
     elif text == "⚙️ إعدادات القنوات":
         chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
         kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
         kb.append([InlineKeyboardButton("🔗 ربط قناة", callback_data='add_new')])
         await update.message.reply_text("إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
 
-async def show_selection_menu(update, context):
-    query = update.callback_query
-    chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
-    selected = context.user_data.get('selected', [])
-    kb = [[InlineKeyboardButton(f"{'✅ ' if str(cid) in selected else '⬜️ '}{title}", callback_data=f"tog_{cid}")] for cid, title in chats]
-    kb.append([InlineKeyboardButton("🚀 نشر", callback_data="pub_selected"), InlineKeyboardButton("📢 الكل", callback_data="pub_all")])
-    await query.edit_message_text("🎯 اختر وجهة النشر:", reply_markup=InlineKeyboardMarkup(kb))
-
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
     await query.answer()
 
-    if data == "show_menu": await show_selection_menu(update, context)
+    if data == "show_menu":
+        chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
+        selected = context.user_data.get('selected', [])
+        kb = [[InlineKeyboardButton(f"{'✅ ' if str(cid) in selected else '⬜️ '}{title}", callback_data=f"tog_{cid}")] for cid, title in chats]
+        kb.append([InlineKeyboardButton("🚀 نشر", callback_data="pub_selected"), InlineKeyboardButton("📢 الكل", callback_data="pub_all")])
+        await query.edit_message_text("🎯 اختر وجهة النشر:", reply_markup=InlineKeyboardMarkup(kb))
+    
     elif data.startswith('tog_'):
         cid = data.split('_')[1]
         if cid in context.user_data['selected']: context.user_data['selected'].remove(cid)
         else: context.user_data['selected'].append(cid)
-        await show_selection_menu(update, context)
+        await callback_handler(update, context) # تحديث القائمة
+        
     elif data.startswith('pub_'):
         drafts = context.user_data.get('drafts', [])
         targets = [str(c[0]) for c in db_query("SELECT chat_id FROM linked_chats", fetch=True)] if data == "pub_all" else context.user_data.get('selected', [])
         
-        await query.edit_message_text("⏳ جاري النشر المتسلسل...")
+        await query.edit_message_text("⏳ جاري النشر...")
         sent = 0
         for quiz in drafts:
             for tid in targets:
                 if await send_single_poll(context, tid, quiz): sent += 1
                 await asyncio.sleep(1.5)
-        await query.edit_message_text(f"✅ تم الانتهاء! تم إرسال {sent} استطلاع.")
-    elif data == 'add_new': await query.edit_message_text("أرسل يوزر القناة (@) أو الآيدي:")
+        await query.edit_message_text(f"✅ تم الانتهاء! إرسال {sent} سؤال بنجاح.")
+
+    elif data == 'add_new': await query.edit_message_text("أرسل معرف القناة (@) أو الآيدي:")
 
 if __name__ == '__main__':
-    print("🚀 البوت يعمل الآن - نسخة شاملة!")
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT | filters.Document.ALL, handle_msg))
+    print("🚀 البوت يعمل!")
     app.run_polling()
