@@ -3,13 +3,12 @@ import logging
 import asyncio
 import os
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, Poll
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Poll
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 
-# 🔴 تحميل الإعدادات
+# 🔴 الإعدادات
 load_dotenv()
 TOKEN = os.getenv("TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 
@@ -54,7 +53,7 @@ def parse_multiple_quizzes(text):
             all_quizzes.append({'q': q, 'opts': opts, 'c': c_idx, 'e': exp})
     return all_quizzes
 
-# --- الوظائف ---
+# --- إرسال سؤال واحد ---
 async def send_single_poll(context, chat_id, quiz):
     try:
         await context.bot.send_poll(chat_id, quiz['q'], quiz['opts'], type=Poll.QUIZ, 
@@ -64,9 +63,10 @@ async def send_single_poll(context, chat_id, quiz):
         logging.error(f"Error sending to {chat_id}: {e}")
         return False
 
+# --- الأوامر ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[KeyboardButton("📝 إرسال بنك أسئلة")], [KeyboardButton("⚙️ إعدادات القنوات")]]
-    await update.message.reply_text("مرحباً! استخدم الأزرار أدناه للتحكم في البوت.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
+    await update.message.reply_text("مرحباً بك! اختر إجراءً:", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
 
 async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
@@ -82,7 +82,7 @@ async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif context.user_data.get('state') == 'waiting_quiz':
         quizzes = parse_multiple_quizzes(text)
         if not quizzes:
-            await update.message.reply_text("❌ صيغة خاطئة. تأكد من وجود '*' للسؤال و '+' للإجابات.")
+            await update.message.reply_text("❌ صيغة خاطئة. تأكد من البدء بـ * للسؤال و + للإجابات.")
             return
         context.user_data['drafts'] = quizzes
         context.user_data['selected'] = []
@@ -131,17 +131,20 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("⚠️ لم يتم اختيار قنوات!")
             return
         
-        await query.edit_message_text("⏳ جاري النشر المتوازي...")
-        tasks = [send_single_poll(context, tid, q) for tid in targets for q in drafts]
-        results = await asyncio.gather(*tasks)
-        await query.edit_message_text(f"✅ تم الانتهاء. تم إرسال {sum(results)} استطلاع بنجاح.")
+        await query.edit_message_text("⏳ جاري الإرسال المتسلسل (الرجاء الانتظار)...")
+        
+        sent_count = 0
+        for quiz in drafts:
+            for tid in targets:
+                if await send_single_poll(context, tid, quiz):
+                    sent_count += 1
+                await asyncio.sleep(1.5) # تأخير إجباري لضمان الترتيب وعدم الحظر
+        
+        await query.edit_message_text(f"✅ تم الانتهاء. تم إرسال {sent_count} استطلاع بنجاح.")
 
 if __name__ == '__main__':
-    if not TOKEN:
-        print("❌ خطأ: يرجى وضع التوكن في ملف .env"); exit()
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_msg))
-    print("🚀 البوت يعمل الآن بكفاءة...")
     app.run_polling()
