@@ -3,12 +3,14 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKe
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 
 TOKEN = os.getenv("TOKEN")
-# قمت بتثبيت قاعدة البيانات في ملف واحد
 DB_PATH = "multi_quiz.db"
+logging.basicConfig(level=logging.INFO)
 
-# --- قاعدة البيانات (لا تلمسها) ---
+# --- قاعدة بيانات محمية ---
 def db_query(query, params=(), fetch=False):
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # حماية: التأكد من وجود الجدول في كل مرة
+    conn.execute('CREATE TABLE IF NOT EXISTS linked_chats (chat_id TEXT PRIMARY KEY, title TEXT)')
     c = conn.cursor()
     c.execute(query, params)
     res = c.fetchall() if fetch else None
@@ -16,36 +18,26 @@ def db_query(query, params=(), fetch=False):
     conn.close()
     return res
 
-# --- المحلل (النسخة اللي بتعرف تقرأ ملفك + بتضيف ترقيم) ---
+# --- المحلل ---
 def parse_quizzes(text):
-    # التقسيم بناءً على *1. *2.
     blocks = re.split(r'(?m)^\*\d+\.', text)
     quizzes = []
     letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
-    
     for i, block in enumerate(blocks[1:], 1):
         lines = [l.strip() for l in block.split('\n') if l.strip()]
         if len(lines) < 3: continue
-        
-        # إضافة ترقيم للسؤال
         q = f"{i}. {lines[0]}"[:300]
         opts, c_idx, exp = [], 0, ""
-        
         for line in lines[1:]:
             if line.startswith('#'): exp = line[1:].strip()
             elif line.startswith('+'):
                 opt = line[1:].strip()
-                if opt.endswith('='): 
-                    c_idx = len(opts)
-                    opt = opt[:-1].strip()
-                # إضافة ترقيم A. B. C.
+                if opt.endswith('='): c_idx = len(opts); opt = opt[:-1].strip()
                 opts.append(f"{letters[len(opts)]}. {opt}"[:100])
-        
-        if q and len(opts) >= 2: 
-            quizzes.append({'q': q, 'opts': opts[:10], 'c': c_idx, 'e': exp[:200]})
+        if q and len(opts) >= 2: quizzes.append({'q': q, 'opts': opts[:10], 'c': c_idx, 'e': exp[:200]})
     return quizzes
 
-# --- الدوال الأساسية (التي لا تلمس الربط) ---
+# --- الدوال ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kb = [[KeyboardButton("📝 إرسال بنك أسئلة")], [KeyboardButton("⚙️ إعدادات القنوات")]]
     await update.message.reply_text("البوت جاهز.", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
@@ -53,13 +45,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     if text == "📝 إرسال بنك أسئلة":
-        await update.message.reply_text("أرسل الملف:")
+        await update.message.reply_text("أرسل ملف الأسئلة:")
         context.user_data['state'] = 'wait_file'
     elif text == "⚙️ إعدادات القنوات":
         chats = db_query("SELECT chat_id, title FROM linked_chats", fetch=True)
         kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
         kb.append([InlineKeyboardButton("🔗 ربط جديد", callback_data='add_new')])
-        await update.message.reply_text("إدارة:", reply_markup=InlineKeyboardMarkup(kb))
+        await update.message.reply_text("إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
     elif context.user_data.get('state') == 'wait_file' and update.message.document:
         file = await context.bot.get_file(update.message.document.file_id)
         content = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
@@ -85,8 +77,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for tid in targets:
                 try: 
                     await context.bot.send_poll(tid, q['q'], q['opts'], type=Poll.QUIZ, correct_option_id=q['c'], explanation=q['e'], is_anonymous=True)
-                    await asyncio.sleep(1.8) # تأخير لضمان عدم الضياع
-                except Exception as e: logging.error(f"Err: {e}")
+                    await asyncio.sleep(1.8)
+                except: continue
         await query.edit_message_text("✅ تم.")
     elif query.data == 'add_new': context.user_data['state'] = 'link_chat'; await query.edit_message_text("أرسل اليوزر أو الآيدي:")
     elif query.data.startswith('rem_'): 
