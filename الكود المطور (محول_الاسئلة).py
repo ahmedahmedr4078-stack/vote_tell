@@ -2,26 +2,26 @@ import sqlite3
 import asyncio
 import os
 import re
-from telegram import Update, Poll
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
+from dotenv import load_dotenv
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, Poll
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
 
-# --- الإعدادات ---
-# تأكد من وضع التوكن في ملف .env أو استبدال os.getenv بـ "TOKEN_HERE"
-TOKEN = os.getenv("TOKEN") 
+# 🔴 الإعدادات
+load_dotenv()
+TOKEN = os.getenv("TOKEN")
 DB_PATH = "multi_quiz.db"
 
 # --- قاعدة البيانات ---
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.execute('CREATE TABLE IF NOT EXISTS linked_chats (chat_id TEXT PRIMARY KEY, title TEXT)')
     conn.commit()
     conn.close()
 
 init_db()
 
-# --- المحلل (النسخة النهائية) ---
+# --- المحلل الذكي (المضبوط على ملفاتك) ---
 def parse_multiple_quizzes(text):
-    # يبحث عن أي سؤال يبدأ بـ * متبوع برقم ثم نقطة
     blocks = re.split(r'(?m)^\*\d+\.', text)
     all_quizzes = []
     for part in blocks[1:]:
@@ -41,80 +41,95 @@ def parse_multiple_quizzes(text):
             all_quizzes.append({'q': q[:300], 'opts': opts[:10], 'c': c_idx, 'e': exp[:200]})
     return all_quizzes
 
-# --- الأوامر ---
+# --- الدوال ---
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🚀 أهلاً بك! بوت بنك الأسئلة يعمل الآن.\n\n"
-        "الأوامر المتاحة:\n"
-        "/link @username - لربط قناة جديدة (يجب أن يكون البوت مشرفاً)\n"
-        "/list - لعرض القنوات المرتبطة\n"
-        "/remove @username - لحذف قناة\n\n"
-        "أرسل ملف .txt يحتوي على الأسئلة وسأقوم بنشرها فوراً."
-    )
+    kb = [[KeyboardButton("📝 إرسال بنك أسئلة")], [KeyboardButton("⚙️ إعدادات القنوات")]]
+    await update.message.reply_text("مرحباً! أنا جاهز للنشر. استخدم الأزرار أدناه:", reply_markup=ReplyKeyboardMarkup(kb, resize_keyboard=True))
 
-async def link_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("استخدم: /link @username")
+async def handle_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_data = context.user_data
+    text = update.message.text
+    
+    # التعامل مع الملفات
+    if update.message.document:
+        file = await context.bot.get_file(update.message.document.file_id)
+        content = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
+        quizzes = parse_multiple_quizzes(content)
+        if not quizzes: await update.message.reply_text("❌ لم أجد أسئلة بالتنسيق المطلوب."); return
+        user_data['drafts'] = quizzes
+        await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال. هل تريد النشر؟", 
+                                       reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("نعم، اختر القنوات", callback_data="show_menu")]]))
         return
-    try:
-        chat = await context.bot.get_chat(context.args[0])
+
+    if text == "📝 إرسال بنك أسئلة":
+        await update.message.reply_text("أرسل ملف الـ txt الآن:")
+    elif text == "⚙️ إعدادات القنوات":
+        await show_channels(update, context)
+
+async def show_channels(update, context, is_callback=False):
+    conn = sqlite3.connect(DB_PATH)
+    chats = conn.execute("SELECT chat_id, title FROM linked_chats").fetchall()
+    conn.close()
+    kb = [[InlineKeyboardButton(f"❌ {c[1]}", callback_data=f"rem_{c[0]}")] for c in chats]
+    kb.append([InlineKeyboardButton("🔗 إضافة قناة", callback_data="add_new")])
+    if is_callback: await update.callback_query.edit_message_text("⚙️ إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
+    else: await update.message.reply_text("⚙️ إدارة القنوات:", reply_markup=InlineKeyboardMarkup(kb))
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+    await query.answer()
+
+    if data == "show_menu":
         conn = sqlite3.connect(DB_PATH)
-        conn.execute("INSERT OR REPLACE INTO linked_chats VALUES (?, ?)", (str(chat.id), chat.title))
-        conn.commit()
+        chats = conn.execute("SELECT chat_id, title FROM linked_chats").fetchall()
         conn.close()
-        await update.message.reply_text(f"✅ تم ربط القناة: {chat.title}")
-    except Exception as e:
-        await update.message.reply_text(f"❌ فشل الربط! تأكد أن البوت مشرف في القناة.\nالخطأ: {e}")
+        kb = [[InlineKeyboardButton(f"{c[1]}", callback_data=f"pub_{c[0]}")] for c in chats]
+        kb.append([InlineKeyboardButton("📢 نشر في الكل", callback_data="pub_all")])
+        await query.edit_message_text("🎯 اختر وجهة النشر:", reply_markup=InlineKeyboardMarkup(kb))
+        
+    elif data.startswith("pub_"):
+        drafts = context.user_data.get('drafts', [])
+        target = data.split('_')[1]
+        conn = sqlite3.connect(DB_PATH)
+        targets = [target] if target != "all" else [c[0] for c in conn.execute("SELECT chat_id FROM linked_chats").fetchall()]
+        conn.close()
+        
+        await query.edit_message_text("⏳ جاري النشر...")
+        for q in drafts:
+            for tid in targets:
+                try: 
+                    await context.bot.send_poll(tid, q['q'], q['opts'], type=Poll.QUIZ, correct_option_id=q['c'], explanation=q['e'], is_anonymous=True)
+                    await asyncio.sleep(1.2)
+                except: continue
+        await query.edit_message_text("✅ تم الانتهاء من النشر.")
+        
+    elif data == "add_new":
+        context.user_data['state'] = 'linking'
+        await query.edit_message_text("أرسل يوزر القناة (مثل @channel) أو الآيدي الآن:")
+        
+    elif data.startswith("rem_"):
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute("DELETE FROM linked_chats WHERE chat_id=?", (data.split('_')[1],))
+        conn.commit(); conn.close()
+        await show_channels(update, context, True)
 
-async def list_chats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    conn = sqlite3.connect(DB_PATH)
-    chats = conn.execute("SELECT title FROM linked_chats").fetchall()
-    conn.close()
-    if not chats: await update.message.reply_text("لا توجد قنوات مرتبطة.")
-    else: await update.message.reply_text("القنوات المرتبطة:\n" + "\n".join([c[0] for c in chats]))
-
-async def remove_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args: return
-    chat_username = context.args[0]
-    conn = sqlite3.connect(DB_PATH)
-    # حذف القناة بناءً على اليوزر (تقريب) أو ببساطة المسح إذا كنت تعرف الآيدي
-    conn.execute("DELETE FROM linked_chats WHERE title LIKE ?", (f"%{chat_username}%",))
-    conn.commit()
-    conn.close()
-    await update.message.reply_text("✅ تم تنفيذ أمر الحذف (إن وجدت).")
-
-async def handle_docs(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    file = await context.bot.get_file(update.message.document.file_id)
-    content = (await file.download_as_bytearray()).decode('utf-8', errors='ignore')
-    quizzes = parse_multiple_quizzes(content)
-    
-    if not quizzes:
-        await update.message.reply_text("❌ لم أجد أسئلة بالتنسيق الصحيح في الملف.")
-        return
-    
-    conn = sqlite3.connect(DB_PATH)
-    targets = [c[0] for c in conn.execute("SELECT chat_id FROM linked_chats").fetchall()]
-    conn.close()
-    
-    if not targets:
-        await update.message.reply_text("❌ لم يتم ربط أي قناة! استخدم /link أولاً.")
-        return
-
-    await update.message.reply_text(f"✅ تم التعرف على {len(quizzes)} سؤال. جاري النشر...")
-    for q in quizzes:
-        for tid in targets:
-            try:
-                await context.bot.send_poll(tid, q['q'], q['opts'], type=Poll.QUIZ, correct_option_id=q['c'], explanation=q['e'], is_anonymous=True)
-                await asyncio.sleep(1.5)
-            except Exception as e:
-                print(f"Error: {e}")
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get('state') == 'linking':
+        try:
+            chat = await context.bot.get_chat(update.message.text)
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("INSERT OR REPLACE INTO linked_chats VALUES (?, ?)", (str(chat.id), chat.title))
+            conn.commit(); conn.close()
+            await update.message.reply_text(f"✅ تم ربط: {chat.title}")
+            context.user_data['state'] = None
+        except Exception as e: await update.message.reply_text(f"❌ فشل: {e}")
 
 if __name__ == '__main__':
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
-    app.add_handler(CommandHandler('link', link_chat))
-    app.add_handler(CommandHandler('list', list_chats))
-    app.add_handler(CommandHandler('remove', remove_chat))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_docs))
-    print("🚀 البوت يعمل الآن بكفاءة!")
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
+    app.add_handler(MessageHandler(filters.TEXT | filters.Document.ALL, handle_msg))
+    print("🚀 البوت يعمل بنظام الأزرار!")
     app.run_polling()
